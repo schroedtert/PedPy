@@ -7,6 +7,7 @@ import warnings
 from typing import Any, List, Optional
 
 import matplotlib as mpl
+import matplotlib.animation
 import matplotlib.axes
 import matplotlib.pyplot as plt
 import numpy as np
@@ -1639,6 +1640,274 @@ def plot_trajectories(
     axes.set_ylabel(y_label)
 
     return axes
+
+
+def animate_trajectories(  # noqa: PLR0915
+    *,
+    traj: TrajectoryData,
+    walkable_area: Optional[WalkableArea] = None,
+    measurement_areas: Optional[List[MeasurementArea]] = None,
+    measurement_lines: Optional[List[MeasurementLine]] = None,
+    color_data: Optional[pd.DataFrame] = None,
+    color_column: Optional[str] = None,
+    frame_step: int = 1,
+    interval: Optional[float] = None,
+    trail_length: int = 0,
+    axes: Optional[matplotlib.axes.Axes] = None,
+    **kwargs: Any,
+) -> matplotlib.animation.FuncAnimation:
+    """Animate trajectory positions frame-by-frame.
+
+    Returns a :class:`matplotlib.animation.FuncAnimation` that the caller
+    renders in the appropriate context:
+
+    - Jupyter: ``from IPython.display import HTML; HTML(anim.to_jshtml())``
+    - Interactive window: ``plt.show()``
+    - File: ``anim.save("output.mp4")`` (requires *ffmpeg*) or
+      ``anim.save("output.gif")`` (requires *Pillow*)
+
+    Args:
+        traj (TrajectoryData): trajectory to animate
+        walkable_area (WalkableArea, optional): displayed as static background
+        measurement_areas (List[MeasurementArea], optional): displayed as
+            static background
+        measurement_lines (List[MeasurementLine], optional): displayed as
+            static background
+        color_data (pd.DataFrame, optional): per-pedestrian per-frame scalar
+            values used to color the markers. Must contain
+            :data:`~pedpy.column_identifier.ID_COL` and
+            :data:`~pedpy.column_identifier.FRAME_COL` plus the column named
+            by *color_column* (e.g. output of
+            :func:`~pedpy.methods.speed_calculator.compute_individual_speed`).
+        color_column (str, optional): column in *color_data* to map to marker
+            colors. Required when *color_data* is provided.
+        frame_step (int): step between animated frames (default 1)
+        interval (float, optional): delay between frames in milliseconds.
+            Defaults to ``1000 / frame_rate`` so the animation plays at
+            real-time speed.
+        trail_length (int): number of past frames to draw as a fading trail
+            behind each pedestrian. 0 = no trail (default). Pass a large
+            number (e.g. 10 000) to show the full trajectory history.
+        axes (matplotlib.axes.Axes, optional): axes to draw on;
+            a new figure is created when None
+        kwargs: additional appearance parameters, see below
+
+    Keyword Args:
+        ped_color (optional): marker color when *color_data* is not provided
+        ped_size (optional): marker size (default 20)
+        ped_marker (optional): marker style (default ``"o"``)
+        ped_alpha (optional): marker alpha (default 1.0)
+        cmap (optional): colormap name when *color_data* is provided
+            (default ``"jet"``)
+        vmin (optional): colormap lower bound (default: data minimum)
+        vmax (optional): colormap upper bound (default: data maximum)
+        cb_label (optional): colorbar label (defaults to *color_column* name)
+        ma_line_color (optional): border color of measurement areas
+        ma_line_width (optional): border line width of measurement areas
+        ma_color (optional): fill color of measurement areas
+        ma_alpha (optional): fill alpha of measurement areas
+        ml_color (optional): color of measurement lines
+        ml_width (optional): line width of measurement lines
+        trail_color (optional): color of the trail lines (default: same as
+            *ped_color*)
+        trail_width (optional): line width of the trail (default 1.0)
+        border_line_color (optional): walkable area border color
+        border_line_width (optional): walkable area border line width
+        hole_color (optional): color of walkable area holes
+        hole_alpha (optional): alpha of walkable area holes
+        title (optional): axes title
+        x_label (optional): x-axis label
+        y_label (optional): y-axis label
+
+    Returns:
+        :class:`matplotlib.animation.FuncAnimation`
+    """
+    ped_color = kwargs.pop("ped_color", PEDPY_BLUE)
+    ped_size = kwargs.pop("ped_size", 20)
+    ped_marker = kwargs.pop("ped_marker", "o")
+    ped_alpha = kwargs.pop("ped_alpha", 1.0)
+    trail_color_rgb = np.array(to_rgb(kwargs.pop("trail_color", ped_color)))
+    trail_width = kwargs.pop("trail_width", 1.0)
+    cmap_name = kwargs.pop("cmap", "jet")
+    vmin = kwargs.pop("vmin", None)
+    vmax = kwargs.pop("vmax", None)
+    cb_label = kwargs.pop("cb_label", None)
+
+    ma_line_color = kwargs.pop("ma_line_color", PEDPY_BLUE)
+    ma_line_width = kwargs.pop("ma_line_width", 1.0)
+    ma_color = kwargs.pop("ma_color", PEDPY_BLUE)
+    ma_alpha = kwargs.pop("ma_alpha", 0.2)
+    ml_color = kwargs.pop("ml_color", PEDPY_BLUE)
+    ml_width = kwargs.pop("ml_width", 1.0)
+
+    title = kwargs.pop("title", "")
+    x_label = kwargs.pop("x_label", "x / m")
+    y_label = kwargs.pop("y_label", "y / m")
+
+    if axes is None:
+        _, axes = plt.subplots()
+    fig = axes.get_figure()
+
+    # Draw static background elements once
+    if walkable_area is not None:
+        plot_walkable_area(walkable_area=walkable_area, axes=axes, **kwargs)
+
+    if measurement_areas is not None:
+        for ma in measurement_areas:
+            _plot_polygon(
+                axes=axes,
+                polygon=ma.polygon,
+                line_color=ma_line_color,
+                line_width=ma_line_width,
+                polygon_alpha=ma_alpha,
+                polygon_color=ma_color,
+            )
+
+    if measurement_lines is not None:
+        for ml in measurement_lines:
+            axes.plot(*ml.xy, color=ml_color, linewidth=ml_width)
+
+    # Fix axis limits before animation so they don't shift per frame
+    x_min, y_min, x_max, y_max = walkable_area.bounds if walkable_area is not None else traj.bounds
+    margin_x = 0.05 * (x_max - x_min) or 0.5
+    margin_y = 0.05 * (y_max - y_min) or 0.5
+    axes.set_xlim(x_min - margin_x, x_max + margin_x)
+    axes.set_ylim(y_min - margin_y, y_max + margin_y)
+    axes.set_aspect("equal")
+    axes.set_xlabel(x_label)
+    axes.set_ylabel(y_label)
+    title_artist = axes.title
+
+    trail_collection = matplotlib.collections.LineCollection([], linewidths=trail_width, zorder=4)
+    axes.add_collection(trail_collection)
+
+    use_color_data = color_data is not None and color_column is not None
+
+    # Flatten all data into numpy arrays once, sorted by frame, so that the
+    # per-frame update only has to slice them
+    frame_data = traj.data[[ID_COL, FRAME_COL, X_COL, Y_COL]]
+    if use_color_data:
+        color_values = color_data[[ID_COL, FRAME_COL]].assign(_color=color_data[color_column].to_numpy(dtype=float))
+        frame_data = frame_data.merge(color_values, on=[ID_COL, FRAME_COL], how="left")
+    frame_data = frame_data.sort_values(FRAME_COL, kind="stable")
+    ids = frame_data[ID_COL].to_numpy()
+    frame_arr = frame_data[FRAME_COL].to_numpy()
+    xy = frame_data[[X_COL, Y_COL]].to_numpy()
+    colors = frame_data["_color"].to_numpy() if use_color_data else None
+
+    unique_frames, frame_starts = np.unique(frame_arr, return_index=True)
+    frame_ends = np.append(frame_starts[1:], len(frame_arr))
+    frame_slices = dict(
+        zip(unique_frames.tolist(), zip(frame_starts.tolist(), frame_ends.tolist(), strict=True), strict=True)
+    )
+
+    if trail_length > 0:
+        # Same data ordered by (id, frame): the trail of a pedestrian is a contiguous slice
+        id_order = np.lexsort((frame_arr, ids))
+        id_rank = np.empty_like(id_order)  # position of each frame-ordered row in id order
+        id_rank[id_order] = np.arange(len(id_order))
+        trail_ids = ids[id_order]
+        trail_xy = xy[id_order]
+        trail_segments = np.stack([trail_xy[:-1], trail_xy[1:]], axis=1)
+        is_first = np.concatenate([[True], trail_ids[1:] != trail_ids[:-1]])
+        ped_first_row = np.maximum.accumulate(np.where(is_first, np.arange(len(trail_ids)), 0))
+        if use_color_data:
+            # A segment takes the last known value of its pedestrian at its start
+            trail_values = pd.Series(colors[id_order]).groupby(trail_ids).ffill().to_numpy()
+
+    if use_color_data:
+        if vmin is None:
+            vmin = float(color_data[color_column].min())
+        if vmax is None:
+            vmax = float(color_data[color_column].max())
+        norm = mpl.colors.Normalize(vmin=vmin, vmax=vmax)
+        # Dummy point so PathCollection has cmap/norm initialized; cleared by _init
+        scatter = axes.scatter(
+            [0],
+            [0],
+            c=[vmin],
+            cmap=cmap_name,
+            norm=norm,
+            s=ped_size,
+            marker=ped_marker,
+            alpha=ped_alpha,
+            zorder=5,
+        )
+        sm = mpl.cm.ScalarMappable(norm=norm, cmap=cmap_name)
+        sm.set_array([])
+        fig.colorbar(sm, ax=axes, label=cb_label if cb_label is not None else color_column)
+    else:
+        scatter = axes.scatter(
+            [0],
+            [0],
+            color=ped_color,
+            s=ped_size,
+            marker=ped_marker,
+            alpha=ped_alpha,
+            zorder=5,
+        )
+
+    frames = unique_frames[::frame_step].tolist()
+    time_available = traj.frame_rate > 0
+    if interval is None:
+        interval = 1000 / traj.frame_rate if time_available else 50
+
+    def _frame_title(frame: int) -> str:
+        time_str = f"  t = {frame / traj.frame_rate:.2f} s" if time_available else ""
+        frame_str = f"Frame: {frame}{time_str}"
+        return f"{title}  –  {frame_str}" if title else frame_str  # noqa: RUF001
+
+    def _init():
+        scatter.set_offsets(np.empty((0, 2)))
+        if use_color_data:
+            scatter.set_array(np.array([]))
+        trail_collection.set_segments([])
+        title_artist.set_text(title)
+        return scatter, trail_collection, title_artist
+
+    def _update_trails(start: int, end: int) -> None:
+        # Trail of each pedestrian in the frame: the segments between the
+        # (up to) trail_length latest rows of its id-ordered data
+        last = id_rank[start:end]
+        first = np.maximum(last - (trail_length - 1), ped_first_row[last])
+        counts = last - first
+        total = int(counts.sum())
+        if total == 0:
+            trail_collection.set_segments([])
+            return
+
+        offsets = np.cumsum(counts) - counts
+        pos = np.arange(total) - np.repeat(offsets, counts)
+        seg_idx = np.repeat(first, counts) + pos
+        # Alpha fades linearly from near-0 (oldest) to 1 (newest)
+        alphas = (pos + 1) / np.repeat(counts, counts)
+        if use_color_data:
+            rgba = sm.to_rgba(trail_values[seg_idx])
+            rgba[:, 3] = alphas
+        else:
+            rgba = np.column_stack([np.broadcast_to(trail_color_rgb, (total, 3)), alphas])
+        trail_collection.set_segments(trail_segments[seg_idx])
+        trail_collection.set_color(rgba)
+
+    def _update(frame: int):
+        start, end = frame_slices[frame]
+        scatter.set_offsets(xy[start:end])
+        if use_color_data:
+            scatter.set_array(colors[start:end])
+        if trail_length > 0:
+            _update_trails(start, end)
+
+        title_artist.set_text(_frame_title(frame))
+        return scatter, trail_collection, title_artist
+
+    return matplotlib.animation.FuncAnimation(
+        fig,
+        _update,
+        init_func=_init,
+        frames=frames,
+        interval=interval,
+        blit=True,
+    )
 
 
 def plot_measurement_setup(
